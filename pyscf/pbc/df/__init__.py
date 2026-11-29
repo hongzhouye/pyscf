@@ -20,6 +20,7 @@ from . import df
 from . import mdf
 from .df import DF, GDF
 from .rsdf import RSDF, RSGDF
+from .srsdf import SRSDF
 from .mdf import MDF
 from .aft import AFTDF
 from .fft import FFTDF
