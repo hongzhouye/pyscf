@@ -613,6 +613,46 @@ class SRSDF(GDF):
             for block in lib.map_with_prefetch(load, lib.prange(p0, p1, blksize)):
                 yield block
 
+    def get_kpairs(self, kpts=None, unique=False):
+        '''k-point pairs (ki, kj) of every momentum transfer, with
+        ``kpts[ki] = kpts[kj] - qpts[q_id]`` as in :meth:`loop_kspace`.
+
+        Kwargs:
+            kpts : (nkpts, 3) array
+                k-points covering the k-mesh, in any order. Default is
+                ``self.kpts``.
+            unique : bool
+                Whether to keep only one q of each conjugate pair, and only
+                the pairs with ``ki <= kj`` for a self-conjugate q. The
+                factors of a dropped pair (kj, ki) of -q are ``Y[Q]^H`` for
+                the factors Y of the kept pair (ki, kj) of q.
+
+        Returns:
+            q_ids : list of int
+            ki, kj : lists of 1D arrays, the indices of kpts for each q_id.
+        '''
+        if kpts is None:
+            kpts = self.kpts
+        kmesh = self.kmesh
+        kidx = self.check_kpts(kpts)
+        nkpts = len(kidx)
+        inverse = np.empty(nkpts, dtype=np.intp)
+        inverse[np.ravel_multi_index(kidx.T, kmesh)] = np.arange(nkpts)
+        qconj = _conjugate_cells(kmesh)
+        q_ids = [iq for iq in range(len(qconj)) if not unique or iq <= qconj[iq]]
+        kis = []
+        kjs = []
+        for iq in q_ids:
+            qidx = np.asarray(np.unravel_index(iq, kmesh))
+            ki = inverse[np.ravel_multi_index(((kidx-qidx) % kmesh).T, kmesh)]
+            kj = np.arange(nkpts)
+            if unique and iq == qconj[iq]:
+                mask = ki <= kj
+                ki, kj = ki[mask], kj[mask]
+            kis.append(ki)
+            kjs.append(kj)
+        return q_ids, kis, kjs
+
     def loop_kspace(self, q_ids=None, kpts=None, blksize=None, kblksize=None):
         '''Iterate over the dense DF factors of the k-point pairs of a sequence
         of momentum transfers. See :meth:`SparseCDERI.loop_kspace`.
@@ -649,6 +689,72 @@ class SRSDF(GDF):
             for out in data.loop_kspace(q_ids, kpts, blksize, kblksize,
                                         verbose=logger.new_logger(self)):
                 yield out
+
+    def loop_ao2mo_kspace(self, mo_coeffs, q_ids=None, kpts=None, unique=False,
+                          blksize=None, kblksize=None, kj_ids=None):
+        '''Iterate over the MO-transformed DF factors of the k-point pairs of
+        a sequence of momentum transfers.
+
+        For each q_id and each pair (ki, kj) of :meth:`get_kpairs`, the
+        factors are
+
+            L[Q,p,r] = sum_{mu,nu} C1[ki][mu,p]^* Y[Q,mu,nu] C2[kj][nu,r]
+
+        where Y are the AO-basis factors returned by :meth:`loop_kspace`.
+
+        Args:
+            mo_coeffs : tuple of two (nkpts, nao, nmo) arrays
+                MO coefficients C1 and C2 at the k-points kpts.
+
+        Kwargs:
+            q_ids : sequence of int
+                Momentum transfers ``qpts[q_id]``, in the order of the loop.
+                Default is all those of :meth:`get_kpairs`.
+            kpts : (nkpts, 3) array
+                k-points of mo_coeffs, covering the k-mesh in any order.
+                Default is ``self.kpts``.
+            unique : bool
+                Whether to transform only the symmetry-unique k-point pairs.
+                See :meth:`get_kpairs`.
+            blksize, kblksize : int
+                Numbers of auxiliary AOs and k-point pairs per block. See
+                :meth:`loop_kspace`.
+            kj_ids : sequence of 1D arrays
+                Source k-points kj to transform, one array of indices of
+                kpts per q_id. Default is all those of :meth:`get_kpairs`.
+
+        Yields:
+            ``(q_id, (p0, p1), (ki, kj), Lpr)``. Lpr of shape
+            (len(kj), p1-p0, nmo1, nmo2) holds the factors of the auxiliary
+            AOs p0:p1 of the k-point pairs ``(ki[n], kj[n])``.
+        '''
+        if kpts is None:
+            kpts = self.kpts
+        kpts = np.asarray(kpts).reshape(-1, 3)
+        mo1, mo2 = [np.asarray(mo) for mo in mo_coeffs]
+        nao = self.cell.nao_nr()
+        if mo1.shape[:2] != (len(kpts), nao) or mo2.shape[:2] != (len(kpts), nao):
+            raise ValueError('mo_coeffs must have the shape (nkpts, nao, nmo)')
+        all_q_ids, kis, kjs = self.get_kpairs(kpts, unique)
+        pairs = dict(zip(all_q_ids, zip(kis, kjs)))
+        if q_ids is None:
+            q_ids = all_q_ids
+        q_ids = [int(q_id) for q_id in q_ids]
+        if kj_ids is not None:
+            if len(kj_ids) != len(q_ids) or len(set(q_ids)) != len(q_ids):
+                raise ValueError('kj_ids must have one array per distinct q_id')
+            for q_id, kj_sel in zip(q_ids, kj_ids):
+                ki, kj = pairs[q_id]
+                lookup = np.full(len(kpts), -1, dtype=np.intp)
+                lookup[kj] = np.arange(len(kj))
+                idx = lookup[np.asarray(kj_sel, dtype=np.intp)]
+                if np.any(idx < 0):
+                    raise ValueError('kj_ids contain k-points that are not transformed')
+                pairs[q_id] = (ki[idx], kj[idx])
+        for q_id, aux_slice, (k0, k1), blocks in self.loop_kspace(
+                q_ids, [kpts[pairs[q_id][1]] for q_id in q_ids], blksize, kblksize):
+            ki, kj = [k[k0:k1] for k in pairs[q_id]]
+            yield q_id, aux_slice, (ki, kj), _ao2mo_kpairs(blocks, mo1[ki], mo2[kj])
 
     def sr_loop(self, kpti_kptj=np.zeros((2,3)), max_memory=2000,
                 compact=True, blksize=None, aux_slice=None):
@@ -927,6 +1033,23 @@ class SparseCDERI:
                 raise ValueError('Factors of the opposite momentum transfer are required')
             back = data
         return back, ft.get_phase(self.qpts[q_id])
+
+
+def _ao2mo_kpairs(blocks, mo1, mo2):
+    '''MO transform (nk, naux, nmo1, nmo2) of the dense factors blocks (nk,
+    naux, nao, nao) with mo1[k] on the bra and mo2[k] on the ket. The smaller
+    MO space is transformed first.'''
+    nk, naux, nao = blocks.shape[:3]
+    nmo1, nmo2 = mo1.shape[2], mo2.shape[2]
+    out = np.empty((nk, naux, nmo1, nmo2), dtype=np.result_type(blocks, mo1, mo2))
+    for k in range(nk):
+        if nmo2 <= nmo1:
+            tmp = np.dot(blocks[k].reshape(-1, nao), mo2[k]).reshape(naux, nao, nmo2)
+            out[k] = lib.einsum('pi,Qpa->Qia', mo1[k].conj(), tmp)
+        else:
+            tmp = lib.einsum('pi,Qpq->Qiq', mo1[k].conj(), blocks[k])
+            out[k] = np.dot(tmp.reshape(-1, nao), mo2[k]).reshape(naux, nmo1, nmo2)
+    return out
 
 
 def _work_bytes(nq, naux):

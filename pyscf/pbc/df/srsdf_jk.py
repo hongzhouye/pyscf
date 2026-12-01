@@ -26,7 +26,6 @@ from pyscf.pbc.df.ft_ao import libpbc
 from pyscf.pbc.df.df_jk import (_format_dms, _format_jks, _format_mo, _mo_from_dm,
                                 _ewald_exxdiv_for_G0)
 from pyscf.pbc.lib.kpts_helper import gamma_point
-from pyscf.pbc.df.srsdf import _conjugate_cells
 
 
 def get_j_kpts(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None):
@@ -176,7 +175,7 @@ def get_k_kpts(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None, exxdiv=None):
     log = logger.new_logger(mydf)
     t0 = (logger.process_clock(), logger.perf_counter())
     kpts, _ = _check_kpts(mydf, kpts)
-    kidx = mydf.check_kpts(kpts)
+    mydf.check_kpts(kpts)
     dm_input = dm_kpts
     dm_kpts = lib.asarray(dm_kpts, order='C')
     if np.iscomplexobj(dm_kpts) and dm_kpts.dtype != np.complex128:
@@ -192,10 +191,6 @@ def get_k_kpts(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None, exxdiv=None):
     t1 = log.timer_debug1('vk - init', *t0)
     log.debug1('vk uses %s contractions', 'DM' if mos is None else 'MO')
 
-    kmesh = mydf.kmesh
-    qconj = _conjugate_cells(kmesh)
-    inverse = np.empty(nkpts, dtype=np.intp)
-    inverse[np.ravel_multi_index(kidx.T, kmesh)] = np.arange(nkpts)
     npair = int(mydf.pairs.get_pair_loc(mydf.cell.ao_loc_nr())[-1])
     real_output = gamma_point(kpts) and not np.iscomplexobj(dms)
     is_real = real_output
@@ -215,19 +210,8 @@ def get_k_kpts(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None, exxdiv=None):
     kblksize = min(nkpts, max(1, int((available/blksize-size)/max(1, ksize))))
     log.debug1('vk blocks: auxiliary %d, k-points %d', blksize, kblksize)
 
-    # One q of each conjugate pair. For self-conjugate q, each unordered
-    # k-point pair is transformed once.
-    q_ids = [iq for iq, opposite in enumerate(qconj) if iq <= opposite]
-    targets = []
-    sources = []
-    for iq in q_ids:
-        qidx = np.asarray(np.unravel_index(iq, kmesh))
-        ki = inverse[np.ravel_multi_index(((kidx-qidx) % kmesh).T, kmesh)]
-        kj = np.arange(nkpts)
-        if iq == qconj[iq]:
-            kj = kj[ki <= kj]
-        targets.append(ki)
-        sources.append(kj)
+    # Each unordered k-point pair is transformed once
+    q_ids, targets, sources = mydf.get_kpairs(kpts, unique=True)
     q_index = {iq: i for i, iq in enumerate(q_ids)}
 
     vk = np.zeros(dms.shape, dtype=dtype)
@@ -240,8 +224,8 @@ def get_k_kpts(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None, exxdiv=None):
         for iq, _, (k0, k1), blocks in mydf.loop_kspace(
                 q_ids, [kpts[kj] for kj in sources], blksize, kblksize):
             tick = np.asarray((logger.process_clock(), logger.perf_counter()))
-            kj = sources[q_index[iq]][k0:k1]
-            _contract_k(vk, blocks, kj, targets[q_index[iq]][kj], dens)
+            i = q_index[iq]
+            _contract_k(vk, blocks, sources[i][k0:k1], targets[i][k0:k1], dens)
             tock = np.asarray((logger.process_clock(), logger.perf_counter()))
             tspan_contraction += tock-tick
     log.debug1('    CPU time for vk - cntr %9.2f sec, wall time %9.2f sec',

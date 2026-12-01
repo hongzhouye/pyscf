@@ -24,6 +24,7 @@ from pyscf.pbc import gto as pgto
 from pyscf.pbc import scf as pscf
 from pyscf.pbc.df import srsdf_builder, srsdf_jk
 from pyscf.pbc.df.df import GDF
+from pyscf.pbc.lib import kpts_helper
 from pyscf.pbc.df.srsdf import SRSDF, PairFT, kpts_to_mesh
 
 # Reference values agree with pyscf.pbc.df.GDF (auxbasis='weigend') to 1e-9.
@@ -303,6 +304,45 @@ class KnownValues(unittest.TestCase):
             for compact in (True, False):
                 eri = mydf.get_eri(k, compact=compact)
                 self.assertAlmostEqual(abs(eri - ref.get_eri(k, compact=compact)).max(), 0, 9)
+
+    def test_loop_ao2mo_kspace(self):
+        kpts = cell.make_kpts([3,1,1], scaled_center=[.13, -.07, .11])
+        nkpts, nao = len(kpts), cell.nao_nr()
+        rng = np.random.default_rng(3)
+        mo_o = rng.random((nkpts, nao, 2)) + rng.random((nkpts, nao, 2))*1j
+        mo_v = rng.random((nkpts, nao, 3)) + rng.random((nkpts, nao, 3))*1j
+        mydf = SRSDF(cell, kpts)
+        mydf.auxbasis = 'weigend'
+        ref = GDF(cell, kpts)
+        ref.auxbasis = 'weigend'
+        Lov = {}
+        for q_id, _, (ki, kj), Lpr in mydf.loop_ao2mo_kspace((mo_o, mo_v), blksize=7, kblksize=2):
+            for n in range(len(kj)):
+                Lov.setdefault((ki[n], kj[n]), []).append(Lpr[n])
+        Lov = {key: np.concatenate(val) for key, val in Lov.items()}
+        self.assertEqual(len(Lov), nkpts**2)
+        kconserv = kpts_helper.get_kconserv(cell, kpts)
+        for ki, ka, kj in np.ndindex(nkpts, nkpts, nkpts):
+            kb = kconserv[ki,ka,kj]
+            eri = ref.ao2mo((mo_o[ki], mo_v[ka], mo_o[kj], mo_v[kb]), kpts[[ki,ka,kj,kb]],
+                            compact=False).reshape(2,3,2,3)
+            # (ia|jb) = sum_Q L^q(ki,ka) L^{-q}(kj,kb)
+            self.assertAlmostEqual(abs(lib.einsum('Qia,Qjb->iajb', Lov[ki,ka], Lov[kj,kb])
+                                       - eri).max(), 0, 7)
+
+        # A subset of the source k-points of each q
+        q_ids = [1, 2]
+        kj_ids = [[2, 0], [1]]
+        for q_id, _, (ki, kj), Lpr in mydf.loop_ao2mo_kspace(
+                (mo_o, mo_v), q_ids=q_ids, kj_ids=kj_ids):
+            self.assertEqual(list(kj), kj_ids[q_ids.index(q_id)])
+            for n in range(len(kj)):
+                self.assertAlmostEqual(abs(Lpr[n] - Lov[ki[n],kj[n]]).max(), 0, 12)
+
+        q_ids, ki, kj = mydf.get_kpairs(unique=True)
+        pairs = [tuple(sorted(p)) for a, b in zip(ki, kj) for p in zip(a, b)]
+        self.assertEqual(sorted(pairs), sorted(set(pairs)))
+        self.assertEqual(len(pairs), nkpts*(nkpts+1)//2)
 
     def test_gamma_rhf(self):
         # Gamma-point SCF builds the AO integrals incore with get_ao_eri
