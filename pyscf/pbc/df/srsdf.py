@@ -1038,18 +1038,17 @@ class SparseCDERI:
 def _ao2mo_kpairs(blocks, mo1, mo2):
     '''MO transform (nk, naux, nmo1, nmo2) of the dense factors blocks (nk,
     naux, nao, nao) with mo1[k] on the bra and mo2[k] on the ket. The smaller
-    MO space is transformed first.'''
+    MO space is transformed first. Each step is one batched matrix product
+    over the k-points.'''
     nk, naux, nao = blocks.shape[:3]
     nmo1, nmo2 = mo1.shape[2], mo2.shape[2]
-    out = np.empty((nk, naux, nmo1, nmo2), dtype=np.result_type(blocks, mo1, mo2))
-    for k in range(nk):
-        if nmo2 <= nmo1:
-            tmp = np.dot(blocks[k].reshape(-1, nao), mo2[k]).reshape(naux, nao, nmo2)
-            out[k] = lib.einsum('pi,Qpa->Qia', mo1[k].conj(), tmp)
-        else:
-            tmp = lib.einsum('pi,Qpq->Qiq', mo1[k].conj(), blocks[k])
-            out[k] = np.dot(tmp.reshape(-1, nao), mo2[k]).reshape(naux, nmo1, nmo2)
-    return out
+    # mo1[k]^H, broadcast over the auxiliary AOs
+    mo1h = np.asarray(mo1.conj().transpose(0, 2, 1), order='C')[:,None]
+    if nmo2 <= nmo1:
+        tmp = np.matmul(blocks.reshape(nk, naux*nao, nao), mo2)
+        return np.matmul(mo1h, tmp.reshape(nk, naux, nao, nmo2))
+    tmp = np.matmul(mo1h, blocks)
+    return np.matmul(tmp.reshape(nk, naux*nmo1, nao), mo2).reshape(nk, naux, nmo1, nmo2)
 
 
 def _work_bytes(nq, naux):
